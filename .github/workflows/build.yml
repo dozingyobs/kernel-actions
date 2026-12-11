@@ -32,6 +32,7 @@ jobs:
         VERSION=$(echo "$JSON_DATA" | jq -r --arg moniker "${{ matrix.moniker }}" --arg series "${{ matrix.series }}" '
           .releases[]
           | select(.moniker == $moniker)
+
           | select($series == "" or (.version | startswith($series)))
           | .version
         ' | head -n1)
@@ -81,6 +82,7 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y ccache clang lld llvm build-essential libncurses-dev bison flex libssl-dev libelf-dev lz4 bc debhelper rsync cpio zstd libdw-dev
+        command -v pahole >/dev/null || sudo apt-get install -y dwarves
         echo "/usr/lib/ccache" >> $GITHUB_PATH
         ccache --set-config=cache_dir=$HOME/.ccache
     - name: Apply patches
@@ -99,6 +101,7 @@ jobs:
     - name: Build Kernel
       working-directory: linux
       run: |
+
         cp "$GITHUB_WORKSPACE/configs/${{ matrix.config }}" .config
         make LLVM=1 olddefconfig
         ./scripts/config --enable CONFIG_LTO_CLANG_THIN
@@ -119,12 +122,25 @@ jobs:
         ./scripts/config --disable CONFIG_MODULE_SIG_ALL
         ./scripts/config --set-str CONFIG_MODULE_SIG_KEY ""
         ./scripts/config --set-str CONFIG_MODULE_SIG_HASH ""
-        ./scripts/config --disable CONFIG_DEBUG_INFO
-        ./scripts/config --disable CONFIG_DEBUG_INFO_BTF
-        ./scripts/config --disable CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
-        ./scripts/config --enable CONFIG_DEBUG_INFO_NONE
+
+        # Debug info: DWARF on (only so pahole can produce BTF), BTF on
+        ./scripts/config --disable CONFIG_DEBUG_INFO_NONE
+        ./scripts/config --enable  CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
         ./scripts/config --disable CONFIG_DEBUG_INFO_DWARF4
         ./scripts/config --disable CONFIG_DEBUG_INFO_DWARF5
+        ./scripts/config --disable CONFIG_DEBUG_INFO_REDUCED
+        ./scripts/config --disable CONFIG_DEBUG_INFO_SPLIT
+        ./scripts/config --enable  CONFIG_DEBUG_INFO_BTF
+        ./scripts/config --enable  CONFIG_DEBUG_INFO_BTF_MODULES
+
+        # sched_ext + BPF
+        ./scripts/config --enable CONFIG_BPF
+        ./scripts/config --enable CONFIG_BPF_SYSCALL
+        ./scripts/config --enable CONFIG_BPF_JIT
+        ./scripts/config --enable CONFIG_BPF_JIT_ALWAYS_ON
+        ./scripts/config --enable CONFIG_BPF_JIT_DEFAULT_ON
+        ./scripts/config --enable CONFIG_SCHED_CLASS_EXT
+
         ./scripts/config --disable CONFIG_HZ_300
         ./scripts/config --enable CONFIG_HZ_1000
         ./scripts/config --set-val CONFIG_HZ 1000
@@ -135,8 +151,17 @@ jobs:
         ./scripts/config --enable CONFIG_PREEMPT_DYNAMIC_DEFAULT_FULL
         ./scripts/config --enable CONFIG_MODULE_COMPRESS_ZSTD
         make LLVM=1 olddefconfig
+
+        # Fail loudly if a dependency silently knocked sched_ext out
+        for opt in CONFIG_DEBUG_INFO_BTF CONFIG_SCHED_CLASS_EXT; do
+          grep -q "^${opt}=y" .config || { echo "::error::${opt} not enabled after olddefconfig"; exit 1; }
+        done
+
         export CUSTOM_KCFLAGS="-march=x86-64-v3 -O2 -pipe"
         make LLVM=1 LLVM_IAS=1 CC="ccache clang" KCFLAGS="$CUSTOM_KCFLAGS" INSTALL_MOD_STRIP=1 -j$(nproc) bindeb-pkg LOCALVERSION=-lazy KDEB_COMPRESS=zstd
+
+        # Debug info now triggers a big -dbg package; keep it out of the APT pool
+        rm -f ../linux-image-*-dbg_*.deb
     - name: Move Build Artifacts for Staging
       run: |
         mkdir -p dist
@@ -154,6 +179,11 @@ jobs:
         prerelease: false
         tag_name: v${{ steps.get-version.outputs.version }}-${{ matrix.moniker }}-debug
         name: Linux Kernel v${{ steps.get-version.outputs.version }} (${{ matrix.moniker }}) Build
+
+    - name: Clean build tree before cache save
+      if: always()
+      working-directory: linux
+      run: make LLVM=1 clean
 
     - name: Notify Discord
       if: always()
